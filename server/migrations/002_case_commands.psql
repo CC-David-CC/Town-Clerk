@@ -1,0 +1,230 @@
+BEGIN;
+SET LOCAL search_path=pg_catalog,webos_clerk,pg_temp;
+
+-- A duty is assigned for a particular filing. Later routing supersedes an
+-- earlier assignee while retaining the original instruction in the case.
+CREATE VIEW webos_clerk.current_route AS
+SELECT DISTINCT ON (r.case_id,r.filing_number,r.duty) r.case_id,r.filing_number,r.duty,r.assignee
+FROM routing r JOIN entry e ON e.id=r.entry_id
+ORDER BY r.case_id,r.filing_number,r.duty,e.revision DESC;
+
+CREATE FUNCTION webos_clerk.can_read(c webos_clerk.case_file,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,webos_clerk,pg_temp AS $$
+    SELECT c.applicant=who OR EXISTS (
+        SELECT FROM webos_teams.member m
+        WHERE m.business=c.town AND m.subject=who AND
+        (m.role='manager' OR EXISTS (SELECT FROM current_route r WHERE r.case_id=c.id
+           AND r.assignee=who AND r.filing_number=(SELECT max(f.number) FROM filing f WHERE f.case_id=c.id))))
+$$;
+
+CREATE FUNCTION webos_clerk.open_office(team uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,webos_clerk,pg_temp AS $$
+BEGIN
+    PERFORM webos_teams.manager(team);
+    INSERT INTO office(town,accepting) VALUES(team,true)
+        ON CONFLICT(town) DO UPDATE SET accepting=true WHERE NOT office.accepting;
+END $$;
+
+CREATE FUNCTION webos_clerk.dashboard() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,webos_clerk,pg_temp AS $$
+DECLARE who text := webos_files.actor_for('read');
+BEGIN
+    RETURN jsonb_build_object(
+      'offices',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name,
+          'accepting',coalesce(o.accepting,false),'manager',coalesce(m.role='manager',false)) ORDER BY b.name,b.id)
+        FROM webos_teams.business b LEFT JOIN office o ON o.town=b.id
+        LEFT JOIN webos_teams.member m ON m.business=b.id AND m.subject=who
+        WHERE o.accepting OR m.role='manager'),'[]'::jsonb),
+      'cases',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'town',c.town,'title',c.title,
+          'kind',c.kind,'action',latest.action,'revision',latest.revision)
+          ORDER BY latest.recorded_at DESC,c.id)
+        FROM case_file c CROSS JOIN LATERAL
+          (SELECT e.action,e.revision,e.recorded_at FROM entry e WHERE e.case_id=c.id ORDER BY e.revision DESC LIMIT 1) latest
+        WHERE can_read(c,who)),'[]'::jsonb),
+      'notices',coalesce((SELECT jsonb_agg(jsonb_build_object('id',n.id,'town',b.name,'text',n.text,'at',e.recorded_at)
+          ORDER BY e.recorded_at DESC,n.id) FROM notice n JOIN entry e ON e.id=n.id
+          JOIN case_file c ON c.id=n.case_id JOIN webos_teams.business b ON b.id=c.town),'[]'::jsonb));
+END $$;
+
+CREATE FUNCTION webos_clerk.case_detail(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,webos_clerk,pg_temp AS $$
+DECLARE who text:=webos_files.actor_for('read'); c case_file%ROWTYPE; manager boolean; n integer;
+BEGIN
+    SELECT * INTO c FROM case_file WHERE id=target;
+    IF NOT FOUND OR NOT can_read(c,who) THEN RAISE EXCEPTION 'Case unavailable' USING ERRCODE='42501'; END IF;
+    SELECT EXISTS(SELECT FROM webos_teams.member m WHERE m.business=c.town AND m.subject=who AND m.role='manager') INTO manager;
+    SELECT max(number) INTO n FROM filing WHERE case_id=target;
+    RETURN jsonb_build_object('id',c.id,'town',c.town,'townName',(SELECT name FROM webos_teams.business WHERE id=c.town),
+      'kind',c.kind,'title',c.title,'site',c.site,'applicant',c.applicant,'isApplicant',c.applicant=who,
+      'manager',manager,'number',n,'revision',(SELECT max(revision) FROM entry WHERE case_id=target),
+      'myDuties',coalesce((SELECT jsonb_agg(r.duty ORDER BY r.duty) FROM current_route r
+         JOIN webos_teams.member m ON m.subject=r.assignee AND m.business=c.town
+         WHERE r.case_id=target AND r.filing_number=n AND r.assignee=who),'[]'::jsonb),
+      'staff',CASE WHEN manager THEN coalesce((SELECT jsonb_agg(jsonb_build_object('id',m.subject,'name',a.username)
+          ORDER BY a.username) FROM webos_teams.member m JOIN webos_identity.account a USING(subject)
+          WHERE m.business=c.town AND NOT a.disabled),'[]'::jsonb) ELSE '[]'::jsonb END,
+      'history',(SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('action',e.action,'at',e.recorded_at,
+          'actor',e.actor,'name',a.username,'revision',e.revision,'reference',e.id,
+          'number',coalesce(f.number,r.filing_number,i.filing_number,d.filing_number,ap.filing_number,
+                             ds.filing_number,p.filing_number),
+          'request',f.request,'duty',r.duty,'assignee',r.assignee,'assigneeName',assignee.username,
+          'passed',i.passed,'findings',i.findings,'granted',coalesce(d.granted,ds.granted),
+          'reason',coalesce(d.reason,ds.reasons),'appealUntil',d.appeal_until,'grounds',ap.grounds,
+          'startsOn',t.starts_on,'endsOn',t.ends_on,'conditions',t.conditions,'fee',t.fee::text,
+          'currency',t.currency,'notice',p.text)) ORDER BY e.revision)
+        FROM entry e LEFT JOIN webos_identity.account a ON a.subject=e.actor
+        LEFT JOIN filing f ON f.entry_id=e.id LEFT JOIN routing r ON r.entry_id=e.id
+        LEFT JOIN webos_identity.account assignee ON assignee.subject=r.assignee
+        LEFT JOIN inspection i ON i.entry_id=e.id LEFT JOIN decision d ON d.entry_id=e.id
+        LEFT JOIN appeal ap ON ap.entry_id=e.id LEFT JOIN disposition ds ON ds.entry_id=e.id
+        LEFT JOIN permit_term t ON t.entry_id=e.id LEFT JOIN notice p ON p.id=e.id WHERE e.case_id=target));
+END $$;
+
+CREATE FUNCTION webos_clerk.issue_term(target uuid,period integer,receipt uuid,terms jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,webos_clerk,pg_temp AS $$
+DECLARE start_day date; end_day date;
+BEGIN
+    IF jsonb_typeof(terms) IS DISTINCT FROM 'object'
+       OR NOT terms ?& ARRAY['startsOn','endsOn','conditions','fee','currency']
+       OR terms - ARRAY['startsOn','endsOn','conditions','fee','currency'] <> '{}'
+       OR jsonb_typeof(terms->'conditions') IS DISTINCT FROM 'string'
+       OR (terms->>'startsOn') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+       OR (terms->>'endsOn') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+       OR (terms->>'fee') !~ '^[0-9]{1,19}([.][0-9]{1,8})?$' THEN
+        RAISE EXCEPTION 'Enter the permit dates, conditions, fee and currency' USING ERRCODE='TC422';
+    END IF;
+    start_day=(terms->>'startsOn')::date; end_day=(terms->>'endsOn')::date;
+    IF EXISTS(SELECT FROM permit_term t WHERE t.case_id=target AND t.filing_number<period AND t.ends_on>=start_day) THEN
+        RAISE EXCEPTION 'The renewed term must start after the previous term' USING ERRCODE='TC409';
+    END IF;
+    INSERT INTO permit_term(case_id,filing_number,entry_id,starts_on,ends_on,conditions,currency,fee)
+    VALUES(target,period,receipt,start_day,end_day,terms->>'conditions',terms->>'currency',(terms->>'fee')::numeric);
+END $$;
+
+CREATE FUNCTION webos_clerk.change(team uuid,target uuid,request_id uuid,expected bigint,body jsonb) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,webos_clerk,pg_temp AS $$
+DECLARE action_name text:=body->>'action'; who text;
+    signature bytea; old entry%ROWTYPE; c case_file%ROWTYPE; d decision%ROWTYPE;
+    n integer; head bigint; active_member boolean; dutiful boolean; prior_reviewer text;
+    granted_now boolean; due timestamptz; required text[]; at_time timestamptz;
+BEGIN
+    who=webos_files.actor_for(CASE WHEN action_name='file' THEN 'create' ELSE 'replace' END);
+    IF team IS NULL OR target IS NULL OR request_id IS NULL OR expected IS NULL OR expected<0
+       OR jsonb_typeof(body) IS DISTINCT FROM 'object' OR length(body::text)>20000 THEN
+        RAISE EXCEPTION 'Invalid case command' USING ERRCODE='TC422';
+    END IF;
+    required=CASE action_name WHEN 'file' THEN ARRAY['kind','title','site','request'] WHEN 'renew' THEN ARRAY['request']
+        WHEN 'route' THEN ARRAY['duty','assignee'] WHEN 'inspect' THEN ARRAY['passed','findings']
+        WHEN 'decide' THEN ARRAY['granted','reason','appealUntil'] WHEN 'appeal' THEN ARRAY['grounds']
+        WHEN 'resolve' THEN ARRAY['granted','reason'] WHEN 'publish' THEN ARRAY['notice'] END;
+    IF required IS NULL OR NOT body ?& required OR (body-required-'action'
+        - CASE WHEN action_name IN ('decide','resolve') THEN ARRAY['terms'] ELSE ARRAY[]::text[] END) <> '{}' THEN
+        RAISE EXCEPTION 'Invalid case fields' USING ERRCODE='TC422';
+    END IF;
+    signature=sha256(convert_to(jsonb_build_array(team,target,expected,body)::text,'UTF8'));
+    PERFORM pg_advisory_xact_lock(hashtextextended('webos-clerk:'||target::text,0));
+    SELECT * INTO c FROM case_file WHERE id=target;
+    IF FOUND AND (c.town<>team OR NOT can_read(c,who)) THEN RAISE EXCEPTION 'Case unavailable' USING ERRCODE='42501'; END IF;
+    SELECT * INTO old FROM entry WHERE id=request_id;
+    IF FOUND THEN
+        IF old.actor<>who OR old.case_id<>target OR old.request_digest<>signature THEN
+            RAISE EXCEPTION 'Case reference already used' USING ERRCODE='TC409';
+        END IF;
+        RETURN old.revision;
+    END IF;
+    IF action_name='file' THEN
+        PERFORM FROM office WHERE town=team AND accepting FOR SHARE;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Town intake unavailable' USING ERRCODE='42501'; END IF;
+        IF c.id IS NOT NULL OR expected<>0 THEN RAISE EXCEPTION 'Refresh the case' USING ERRCODE='TC409'; END IF;
+        INSERT INTO case_file(id,town,kind,applicant,title,site)
+            VALUES(target,team,body->>'kind',who,btrim(body->>'title'),nullif(btrim(body->>'site'),''));
+        INSERT INTO entry(id,case_id,revision,action,actor,request_digest) VALUES(request_id,target,1,'file',who,signature);
+        INSERT INTO filing VALUES(target,1,request_id,body->>'request');
+        RETURN 1;
+    END IF;
+    IF c.id IS NULL THEN RAISE EXCEPTION 'Case unavailable' USING ERRCODE='42501'; END IF;
+    SELECT max(revision) INTO head FROM entry WHERE case_id=target;
+    IF head<>expected THEN RAISE EXCEPTION 'Case has changed. Reopen it before continuing.' USING ERRCODE='TC409'; END IF;
+    SELECT max(number) INTO n FROM filing WHERE case_id=target;
+    SELECT * INTO d FROM decision WHERE case_id=target AND filing_number=n;
+    PERFORM FROM webos_teams.member m WHERE m.business=team AND m.subject=who FOR SHARE;
+    active_member=FOUND;
+    SELECT EXISTS(SELECT FROM current_route r WHERE r.case_id=target AND r.filing_number=n
+           AND r.duty=action_name AND r.assignee=who) INTO dutiful;
+    at_time=clock_timestamp();
+    IF action_name IN ('route','publish') THEN
+        PERFORM webos_teams.manager(team);
+    ELSIF action_name IN ('appeal','renew') THEN
+        IF who<>c.applicant THEN RAISE EXCEPTION 'Applicant required' USING ERRCODE='42501'; END IF;
+    ELSIF NOT active_member OR NOT dutiful THEN RAISE EXCEPTION 'This case duty is assigned to another person' USING ERRCODE='42501';
+    END IF;
+    INSERT INTO entry(id,case_id,revision,action,actor,recorded_at,request_digest)
+        VALUES(request_id,target,head+1,action_name,who,at_time,signature);
+    CASE action_name
+    WHEN 'route' THEN
+        IF (body->>'duty'='inspect' AND c.kind<>'permit')
+           OR (body->>'duty' IN ('inspect','decide') AND d.entry_id IS NOT NULL)
+           OR (body->>'duty'='resolve' AND (NOT EXISTS(SELECT FROM appeal WHERE case_id=target AND filing_number=n)
+                OR EXISTS(SELECT FROM disposition WHERE case_id=target AND filing_number=n))) THEN
+            RAISE EXCEPTION 'That duty is unavailable at this stage' USING ERRCODE='TC409';
+        END IF;
+        PERFORM FROM webos_teams.member m JOIN webos_identity.account a USING(subject)
+          WHERE m.business=team AND m.subject=body->>'assignee' AND NOT a.disabled FOR SHARE OF m,a;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose a current member of this town' USING ERRCODE='42501'; END IF;
+        IF body->>'duty'='resolve' AND (SELECT actor FROM entry WHERE id=d.entry_id)=body->>'assignee' THEN
+            RAISE EXCEPTION 'Choose a different reviewer for this appeal' USING ERRCODE='TC409';
+        END IF;
+        INSERT INTO routing VALUES(target,n,request_id,body->>'duty',body->>'assignee');
+    WHEN 'inspect' THEN
+        IF c.kind<>'permit' OR d.entry_id IS NOT NULL OR jsonb_typeof(body->'passed') IS DISTINCT FROM 'boolean' THEN
+            RAISE EXCEPTION 'Inspection unavailable' USING ERRCODE='TC409';
+        END IF;
+        INSERT INTO inspection VALUES(target,n,request_id,(body->>'passed')::boolean,body->>'findings');
+    WHEN 'decide','resolve' THEN
+        IF jsonb_typeof(body->'granted') IS DISTINCT FROM 'boolean' THEN RAISE EXCEPTION 'Select a decision' USING ERRCODE='TC422'; END IF;
+        granted_now=(body->>'granted')::boolean;
+        IF action_name='decide' THEN
+            IF d.entry_id IS NOT NULL THEN RAISE EXCEPTION 'Decision already recorded' USING ERRCODE='TC409'; END IF;
+            due=(body->>'appealUntil')::timestamptz;
+            IF NOT isfinite(due) OR due<=at_time THEN RAISE EXCEPTION 'Enter a future appeal deadline' USING ERRCODE='TC422'; END IF;
+            INSERT INTO decision VALUES(target,n,request_id,granted_now,body->>'reason',due);
+        ELSE
+            SELECT actor INTO prior_reviewer FROM entry WHERE id=d.entry_id;
+            IF who=prior_reviewer OR NOT EXISTS(SELECT FROM appeal WHERE case_id=target AND filing_number=n)
+               OR EXISTS(SELECT FROM disposition WHERE case_id=target AND filing_number=n) THEN
+                RAISE EXCEPTION 'An open appeal and independent reviewer are required' USING ERRCODE='TC409';
+            END IF;
+            INSERT INTO disposition VALUES(target,n,request_id,granted_now,body->>'reason');
+        END IF;
+        IF c.kind='permit' AND granted_now THEN
+            IF (SELECT i.passed FROM inspection i JOIN entry e ON i.entry_id=e.id
+                WHERE i.case_id=target AND i.filing_number=n ORDER BY e.revision DESC LIMIT 1) IS DISTINCT FROM true THEN
+                RAISE EXCEPTION 'A passing site inspection is required' USING ERRCODE='TC409';
+            END IF;
+            PERFORM issue_term(target,n,request_id,body->'terms');
+        ELSIF body?'terms' THEN RAISE EXCEPTION 'Only a granted permit has a term' USING ERRCODE='TC422'; END IF;
+    WHEN 'appeal' THEN
+        IF d.entry_id IS NULL OR at_time>d.appeal_until OR EXISTS(SELECT FROM appeal WHERE case_id=target AND filing_number=n) THEN
+            RAISE EXCEPTION 'The case has no open appeal period' USING ERRCODE='TC409';
+        END IF;
+        INSERT INTO appeal VALUES(target,n,request_id,body->>'grounds');
+    WHEN 'renew' THEN
+        IF c.kind<>'permit' OR NOT coalesce((SELECT granted FROM disposition WHERE case_id=target AND filing_number=n),d.granted,false)
+           OR NOT EXISTS(SELECT FROM permit_term WHERE case_id=target AND filing_number=n)
+           OR EXISTS(SELECT FROM appeal a LEFT JOIN disposition ds USING(case_id,filing_number)
+               WHERE a.case_id=target AND a.filing_number=n AND ds.entry_id IS NULL) THEN
+            RAISE EXCEPTION 'A current issued permit is required for renewal' USING ERRCODE='TC409';
+        END IF;
+        INSERT INTO filing VALUES(target,n+1,request_id,body->>'request');
+    WHEN 'publish' THEN
+        IF d.entry_id IS NULL THEN RAISE EXCEPTION 'Record a decision before publishing notice' USING ERRCODE='TC409'; END IF;
+        INSERT INTO notice VALUES(request_id,target,n,body->>'notice');
+    END CASE;
+    RETURN head+1;
+END $$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_clerk FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_clerk TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_clerk.open_office(uuid),webos_clerk.dashboard(),webos_clerk.case_detail(uuid),
+    webos_clerk.change(uuid,uuid,uuid,bigint,jsonb) TO :"files_role";
+COMMIT;
