@@ -116,6 +116,7 @@ export function mount(host) {
     if (!data.statements.length) body.append(el('p','No town accounts have been published.'));
     for (const summary of data.statements) {
       const row=el('article');
+      row.dataset.statement=summary.id;
       row.append(el('h3',summary.town),el('p',`${summary.starts} to ${summary.through} · Published ${day(summary.issuedAt)}`),
         button('Open statement',async()=>{
           const statement=await readAccounts({id:summary.id});
