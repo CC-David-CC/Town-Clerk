@@ -1,3 +1,5 @@
+import {townAccountsSummary} from './town-accounts-summary.mjs';
+
 const day = value => new Date(value).toLocaleString();
 const stages = {file:'Filed',renew:'Renewal filed',route:'Routed',inspect:'Inspection',decide:'Decision',
   appeal:'Appeal filed',resolve:'Appeal decision',publish:'Notice published'};
@@ -21,6 +23,7 @@ export function mount(host) {
   const page=el('div');page.className='page';
   main.append(heading, status, body); page.append(main);root.append(stylesheet,page);
   let closed=false, busy=false;
+  const controller=new AbortController();
   const active=()=>!closed && subject && subject===host.storage.signedInSubject();
   async function call(operation, fields={}) {
     const ctx=await host.storage.accountFileContext();
@@ -82,7 +85,7 @@ export function mount(host) {
     const open=data.offices.filter(o=>o.accepting);
     if (open.length) actions.append(button('File a petition',()=>newCase(open,'petition')),
       button('Apply for a permit',()=>newCase(open,'permit')));
-    actions.append(button('Open by reference',()=>form('Open a case',
+    actions.append(button('Public accounts',()=>publicAccounts()),button('Open by reference',()=>form('Open a case',
       {id:input('Case reference',{max:36})},'Open case',v=>openCase(v.id.trim()),dashboard)));
     for (const office of data.offices.filter(o=>o.manager && !o.accepting))
       actions.append(button('Open intake for '+office.name,async()=>{await call('open-office',{town:office.id});await dashboard();}));
@@ -97,6 +100,31 @@ export function mount(host) {
     for (const n of data.notices) {
       const notice=el('article');notice.append(el('strong',n.town),el('p',n.text),el('small',day(n.at)));body.append(notice);
     }
+  }
+  async function readAccounts(query) {
+    const response=await fetch('/api/town-accounts?'+new URLSearchParams(query),
+      {credentials:'omit',signal:controller.signal});
+    if (!response.ok) throw Error('The published town accounts could not be opened.');
+    return response.json();
+  }
+  async function publicAccounts(after) {
+    const data=await readAccounts(after ? {after} : {});
+    if (closed) return;
+    body.replaceChildren(el('h2','Public town accounts'));
+    if (subject) body.append(button('Back to Town Clerk',dashboard));
+    if (after) body.append(button('Latest statements',()=>publicAccounts()));
+    if (!data.statements.length) body.append(el('p','No town accounts have been published.'));
+    for (const summary of data.statements) {
+      const row=el('article');
+      row.append(el('h3',summary.town),el('p',`${summary.starts} to ${summary.through} · Published ${day(summary.issuedAt)}`),
+        button('Open statement',async()=>{
+          const statement=await readAccounts({id:summary.id});
+          if (closed) return;
+          body.replaceChildren(button('Back to public accounts',()=>publicAccounts(after)),townAccountsSummary(doc,statement));
+        }));
+      body.append(row);
+    }
+    if (data.next) body.append(button('Older statements',()=>publicAccounts(data.next)));
   }
   function newCase(offices,kind) {
     const id=crypto.randomUUID(),reference=crypto.randomUUID();
@@ -182,6 +210,6 @@ export function mount(host) {
     }
     body.append(el('small','Case reference '+c.id));
   }
-  if (subject) void run(dashboard); else status.textContent='Sign in to use Town Clerk.';
-  return {element,focus:()=>root.querySelector('button')?.focus(),dispose(){closed=true;root.replaceChildren();}};
+  void run(subject ? dashboard : ()=>publicAccounts());
+  return {element,focus:()=>root.querySelector('button')?.focus(),dispose(){closed=true;controller.abort();root.replaceChildren();}};
 }

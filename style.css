@@ -11,6 +11,9 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .actions,.case-row {display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;}
 .case-row,article {border-bottom:1px solid #c4cec7;padding:.7rem 0;}
 article p {margin:.35rem 0;white-space:pre-wrap;overflow-wrap:anywhere;}
+[aria-label="Town accounts summary"] dl {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.4rem .75rem;}
+[aria-label="Town accounts summary"] dd {margin:0;text-align:right;font-variant-numeric:tabular-nums;}
+[aria-label="Town accounts summary"] p {overflow-wrap:anywhere;}
 small {color:#4d5c55;overflow-wrap:anywhere;}
 form {max-width:36rem;}
 label {display:grid;gap:.2rem;margin:.75rem 0;font-weight:600;}
